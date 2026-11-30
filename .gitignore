@@ -1,0 +1,17 @@
+# Environment & downloaded toolchains
+.venv/
+.tinytex/
+models/
+
+# Generated media & audio artifacts
+projects/*
+*.mp4
+*.srt
+
+# Context
+context/*
+
+# Python & macOS caches
+__pycache__/
+*.pyc
+.DS_Store

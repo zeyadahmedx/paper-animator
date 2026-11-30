@@ -1,0 +1,601 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+
+VENV_DIR="${PAPER_ANIMATOR_VENV:-$ROOT_DIR/.venv}"
+TINYTEX_DIR="${PAPER_ANIMATOR_TINYTEX:-$ROOT_DIR/.tinytex}"
+MODELS_DIR="${PAPER_ANIMATOR_MODELS:-$ROOT_DIR/models}"
+
+print_help() {
+  cat <<'EOF'
+paper-animator CLI: plug-and-play Manim + Kokoro-82M workflow for macOS
+
+Usage:
+  ./animator <command> [options]
+
+Commands:
+  init [--demo]              Set up Python .venv, Manim, TinyTeX, and Kokoro weights
+  doctor                     Check local toolchain and model dependencies
+  new <project>              Create context/<project>/ for paper inputs
+  demo [build options]       Render the bundled example-demo project
+  build <project> [options]  Render a project (alias: render)
+  frames <project> [options] Extract PNG frames from a rendered video for visual QA
+  list                       Show available projects and their artifacts (alias: ls)
+  voices                     List supported narrator voice presets
+  help                       Show this help message
+
+Examples:
+  ./animator init
+  ./animator demo --open
+  ./animator new my-paper
+  ./animator build my-paper --hd --voice female --open
+EOF
+}
+
+print_build_help() {
+  cat <<'EOF'
+Usage:
+  ./animator build <project> [options]
+  ./animator render <project> [options]
+
+Options:
+  --draft, -ql          480p15 fast draft (default)
+  --medium, -qm         720p30 medium quality
+  --hd, --high, -qh     1080p60 high quality
+  -qp                   1440p60 quality
+  -qk                   2160p60 4K quality
+  --silent              Render without voiceover (default)
+  --voice [preset]      Synthesize Kokoro voiceover (default preset: male)
+  --force               Re-synthesize cached TTS audio beats
+  --open                Open the output MP4 in macOS default player after build
+  -h, --help            Show this help message
+EOF
+}
+
+print_demo_help() {
+  cat <<'EOF'
+Usage:
+  ./animator demo [build options]
+
+Renders the bundled 'example-demo' project. Accepts all 'build' options.
+
+Examples:
+  ./animator demo --open
+  ./animator demo --hd --voice female --open
+EOF
+}
+
+print_frames_help() {
+  cat <<'EOF'
+Usage:
+  ./animator frames <project> [options]
+
+Options:
+  --silent              Inspect silent video (default)
+  --voice [preset]      Inspect voiced video (default preset: male)
+  --interval <sec>      Extract one frame every N seconds (default: 3.0)
+  --times <t1> [t2...]  Extract frames at explicit timestamps in seconds
+  --srt <path>          Extract midpoint frame for each subtitle beat in SRT
+  --out <dir>           Output directory for PNG frames
+  --open                Open the PNG output folder in Finder
+  -h, --help            Show this help message
+EOF
+}
+
+cmd_init() {
+  local run_demo=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --demo)
+        run_demo=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage:
+  ./animator init [--demo]
+
+Installs Python .venv, Manim, Kokoro-82M weights, and portable TinyTeX.
+Pass --demo to immediately render a silent draft of example-demo afterward.
+EOF
+        return 0
+        ;;
+      *)
+        echo "Error: Unknown option for init: $1" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  "$ROOT_DIR/scripts/setup.sh"
+
+  if [[ "$run_demo" -eq 1 ]]; then
+    echo ""
+    echo "==> Rendering bundled example-demo..."
+    cmd_build example-demo --draft --silent
+  fi
+}
+
+cmd_new() {
+  if [[ $# -eq 0 ]]; then
+    echo "Usage: ./animator new <project>" >&2
+    return 1
+  fi
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    cat <<'EOF'
+Usage:
+  ./animator new <project>
+
+Creates context/<project>/ so you can drop in your paper files and start generating.
+EOF
+    return 0
+  fi
+
+  local project="$1"
+  if [[ ! "$project" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "Error: Invalid project name '$project'. Use letters, numbers, '.', '_', or '-' (starting with a letter or number)." >&2
+    return 1
+  fi
+
+  local target_dir="$ROOT_DIR/context/$project"
+  if [[ -d "$target_dir" ]]; then
+    echo "Project folder already exists: context/$project/"
+  else
+    mkdir -p "$target_dir"
+    echo "Created: context/$project/"
+  fi
+
+  cat <<EOF
+
+Next steps:
+  1. Drop your paper files (.pdf, .tex, figures, code) into context/$project/
+  2. Ask your AI agent: "Create a narrated video for $project"
+     (Or run step-by-step: /create-script, /generate-video, /add-voice)
+EOF
+}
+
+cmd_build() {
+  if [[ $# -eq 0 ]]; then
+    print_build_help >&2
+    return 1
+  fi
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    print_build_help
+    return 0
+  fi
+
+  local project="$1"
+  if [[ "$project" == -* ]]; then
+    echo "Error: Expected <project> name before option '$project'." >&2
+    return 1
+  fi
+  shift
+
+  local build_args=()
+  local audio_mode="silent"
+  local voice_preset="male"
+  local open_after=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        print_build_help
+        return 0
+        ;;
+      --draft|-ql)
+        build_args+=("-ql")
+        shift
+        ;;
+      --medium|-qm)
+        build_args+=("-qm")
+        shift
+        ;;
+      --hd|--high|-qh)
+        build_args+=("-qh")
+        shift
+        ;;
+      -qp|-qk)
+        build_args+=("$1")
+        shift
+        ;;
+      --silent)
+        audio_mode="silent"
+        build_args+=("--silent")
+        shift
+        ;;
+      --voice)
+        audio_mode="voice"
+        if [[ $# -ge 2 && "$2" != -* ]]; then
+          voice_preset="$2"
+          build_args+=("--voice" "$2")
+          shift 2
+        else
+          voice_preset="male"
+          build_args+=("--voice" "male")
+          shift
+        fi
+        ;;
+      --force)
+        build_args+=("--force")
+        shift
+        ;;
+      --open)
+        open_after=1
+        shift
+        ;;
+      *)
+        echo "Error: Unknown option for build: $1" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  "$ROOT_DIR/scripts/build.sh" "$project" ${build_args[@]+"${build_args[@]}"}
+
+  if [[ "$open_after" -eq 1 ]]; then
+    local out_mp4
+    if [[ "$audio_mode" == "voice" ]]; then
+      out_mp4="$ROOT_DIR/projects/$project/${project}_${voice_preset}.mp4"
+    else
+      out_mp4="$ROOT_DIR/projects/$project/${project}_silent.mp4"
+    fi
+    if [[ -f "$out_mp4" ]]; then
+      open "$out_mp4"
+    fi
+  fi
+}
+
+cmd_demo() {
+  if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+    print_demo_help
+    return 0
+  fi
+  cmd_build example-demo "$@"
+}
+
+cmd_frames() {
+  if [[ $# -eq 0 ]]; then
+    print_frames_help >&2
+    return 1
+  fi
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    print_frames_help
+    return 0
+  fi
+
+  local project="$1"
+  if [[ "$project" == -* ]]; then
+    echo "Error: Expected <project> name before option '$project'." >&2
+    return 1
+  fi
+  shift
+
+  local audio_mode="silent"
+  local voice_preset="male"
+  local out_dir=""
+  local open_after=0
+  local mode_set=0
+  local mode_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        print_frames_help
+        return 0
+        ;;
+      --silent)
+        audio_mode="silent"
+        shift
+        ;;
+      --voice)
+        audio_mode="voice"
+        if [[ $# -ge 2 && "$2" != -* ]]; then
+          voice_preset="$2"
+          shift 2
+        else
+          voice_preset="male"
+          shift
+        fi
+        ;;
+      --interval)
+        if [[ $# -lt 2 || "$2" == -* ]]; then
+          echo "Error: --interval requires a numeric seconds value." >&2
+          return 1
+        fi
+        mode_set=1
+        mode_args=("--interval" "$2")
+        shift 2
+        ;;
+      --srt)
+        if [[ $# -lt 2 || "$2" == -* ]]; then
+          echo "Error: --srt requires a file path." >&2
+          return 1
+        fi
+        mode_set=1
+        mode_args=("--srt" "$2")
+        shift 2
+        ;;
+      --times)
+        shift
+        local times_vals=()
+        while [[ $# -gt 0 && "$1" != -* ]]; do
+          times_vals+=("$1")
+          shift
+        done
+        if [[ ${#times_vals[@]} -eq 0 ]]; then
+          echo "Error: --times requires at least one timestamp in seconds." >&2
+          return 1
+        fi
+        mode_set=1
+        mode_args=("--times" "${times_vals[@]}")
+        ;;
+      --out)
+        if [[ $# -lt 2 || "$2" == -* ]]; then
+          echo "Error: --out requires a directory path." >&2
+          return 1
+        fi
+        out_dir="$2"
+        shift 2
+        ;;
+      --open)
+        open_after=1
+        shift
+        ;;
+      *)
+        echo "Error: Unknown option for frames: $1" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    echo "Error: Virtual environment not found at $VENV_DIR. Run ./animator init first." >&2
+    return 1
+  fi
+
+  local proj_dir="$ROOT_DIR/projects/$project"
+  local mp4_path
+  if [[ "$audio_mode" == "voice" ]]; then
+    mp4_path="$proj_dir/${project}_${voice_preset}.mp4"
+    if [[ -z "$out_dir" ]]; then
+      out_dir="/tmp/pa_voiced_${project}"
+    fi
+  else
+    mp4_path="$proj_dir/${project}_silent.mp4"
+    if [[ -z "$out_dir" ]]; then
+      out_dir="/tmp/pa_frames_${project}"
+    fi
+  fi
+
+  if [[ ! -f "$mp4_path" ]]; then
+    if [[ "$audio_mode" == "voice" ]]; then
+      echo "Error: Video not found at $mp4_path. Run ./animator build $project --draft --voice $voice_preset first." >&2
+    else
+      echo "Error: Video not found at $mp4_path. Run ./animator build $project --draft --silent first." >&2
+    fi
+    return 1
+  fi
+
+  if [[ "$mode_set" -eq 0 ]]; then
+    if [[ "$audio_mode" == "voice" && -f "$proj_dir/${project}_${voice_preset}.srt" ]]; then
+      mode_args=("--srt" "$proj_dir/${project}_${voice_preset}.srt")
+    else
+      mode_args=("--interval" "3.0")
+    fi
+  fi
+
+  "$VENV_DIR/bin/python" "$ROOT_DIR/scripts/extract_frames.py" \
+    "$mp4_path" --out "$out_dir" "${mode_args[@]}"
+
+  if [[ "$open_after" -eq 1 ]]; then
+    open "$out_dir"
+  fi
+}
+
+cmd_list() {
+  if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+    echo "Usage: ./animator list"
+    return 0
+  fi
+
+  local names
+  names="$(
+    shopt -s nullglob
+    for dir in "$ROOT_DIR"/context/*/ "$ROOT_DIR"/projects/*/; do
+      basename "${dir%/}"
+    done | sort -u
+  )"
+
+  if [[ -z "$names" ]]; then
+    echo "No projects found yet. Start one with: ./animator new <project>"
+    return 0
+  fi
+
+  printf "%-20s %-9s %-8s %-8s %s\n" "PROJECT" "CONTEXT" "SCRIPT" "SCENE" "VIDEOS"
+  printf "%-20s %-9s %-8s %-8s %s\n" "-------" "-------" "------" "-----" "------"
+
+  local name
+  while IFS= read -r name; do
+    [[ -z "$name" ]] && continue
+    local has_ctx="no"
+    local has_script="no"
+    local has_scene="no"
+    local videos=""
+
+    if [[ -d "$ROOT_DIR/context/$name" ]]; then
+      has_ctx="yes"
+    fi
+    if [[ -f "$ROOT_DIR/projects/$name/narration_script.py" ]]; then
+      has_script="yes"
+    fi
+    if [[ -f "$ROOT_DIR/projects/$name/animation.py" ]]; then
+      has_scene="yes"
+    fi
+
+    videos="$(
+      shopt -s nullglob
+      local first=1
+      for mp4 in "$ROOT_DIR/projects/$name"/*.mp4; do
+        if [[ "$first" -eq 1 ]]; then
+          printf "%s" "$(basename "$mp4")"
+          first=0
+        else
+          printf ", %s" "$(basename "$mp4")"
+        fi
+      done
+    )"
+    if [[ -z "$videos" ]]; then
+      videos="-"
+    fi
+
+    printf "%-20s %-9s %-8s %-8s %s\n" "$name" "$has_ctx" "$has_script" "$has_scene" "$videos"
+  done <<< "$names"
+}
+
+cmd_voices() {
+  if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+    echo "Usage: ./animator voices"
+    return 0
+  fi
+
+  cat <<'EOF'
+Supported Kokoro-82M voice presets:
+  male            Professional, youthful American male (am_michael + am_echo, speed 0.95) [default]
+  male-energetic  Energetic younger American male (am_puck, speed 0.92)
+  male-deep       Deeper documentary American male (am_michael + am_fenrir, speed 0.95)
+  female          Warm American female (af_heart + af_bella, speed 0.95)
+  british-male    Crisp British male (bm_george, speed 0.94)
+  british-female  Warm British female (bf_emma, speed 0.95)
+EOF
+}
+
+cmd_doctor() {
+  if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+    echo "Usage: ./animator doctor"
+    return 0
+  fi
+
+  local missing=0
+
+  # 1. macOS
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "[ok]      macOS ($(uname -m))"
+  else
+    echo "[missing] macOS (detected $(uname -s); paper-animator supports macOS only)"
+    missing=1
+  fi
+
+  # 2. Native C dependencies for Manim (pkg-config, cairo, pango)
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists cairo pango >/dev/null 2>&1; then
+    echo "[ok]      Cairo & Pango (pkg-config)"
+  else
+    echo "[missing] Cairo, Pango, or pkg-config (brew install pkg-config cairo pango)"
+    missing=1
+  fi
+
+  # 3. Python venv + packages
+  if [[ -x "$VENV_DIR/bin/python" ]]; then
+    if "$VENV_DIR/bin/python" -c "import manim, kokoro_onnx, soundfile, srt" >/dev/null 2>&1; then
+      echo "[ok]      Python venv & packages ($VENV_DIR)"
+    else
+      echo "[missing] Python packages in $VENV_DIR (manim, kokoro_onnx, soundfile, srt)"
+      missing=1
+    fi
+  else
+    echo "[missing] Python venv ($VENV_DIR)"
+    missing=1
+  fi
+
+  # 4. ffmpeg
+  if [[ -x "$VENV_DIR/bin/ffmpeg" ]]; then
+    echo "[ok]      ffmpeg ($VENV_DIR/bin/ffmpeg)"
+  elif command -v ffmpeg >/dev/null 2>&1; then
+    echo "[ok]      ffmpeg ($(command -v ffmpeg))"
+  else
+    echo "[missing] ffmpeg"
+    missing=1
+  fi
+
+  # 5. LaTeX / TinyTeX
+  local tbin="$TINYTEX_DIR/bin/universal-darwin"
+  if [[ -x "$tbin/dvisvgm" && -x "$tbin/latex" ]]; then
+    echo "[ok]      TinyTeX ($tbin)"
+  elif command -v dvisvgm >/dev/null 2>&1 && command -v latex >/dev/null 2>&1; then
+    echo "[ok]      LaTeX + dvisvgm (on PATH)"
+  else
+    echo "[missing] LaTeX / TinyTeX ($tbin)"
+    missing=1
+  fi
+
+  # 6. Kokoro weights
+  if [[ -f "$MODELS_DIR/kokoro-v1.0.onnx" && -f "$MODELS_DIR/voices-v1.0.bin" ]]; then
+    echo "[ok]      Kokoro-82M weights ($MODELS_DIR)"
+  else
+    echo "[missing] Kokoro-82M weights ($MODELS_DIR)"
+    missing=1
+  fi
+
+  echo ""
+  if [[ "$missing" -eq 0 ]]; then
+    echo "Environment is ready."
+    return 0
+  else
+    echo "Run ./animator init to install missing components."
+    return 1
+  fi
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then
+    print_help
+    return 0
+  fi
+
+  local cmd="$1"
+  shift
+
+  case "$cmd" in
+    help|-h|--help)
+      print_help
+      ;;
+    init)
+      cmd_init "$@"
+      ;;
+    new)
+      cmd_new "$@"
+      ;;
+    build|render)
+      cmd_build "$@"
+      ;;
+    demo)
+      cmd_demo "$@"
+      ;;
+    frames)
+      cmd_frames "$@"
+      ;;
+    list|ls)
+      cmd_list "$@"
+      ;;
+    voices)
+      cmd_voices "$@"
+      ;;
+    doctor)
+      cmd_doctor "$@"
+      ;;
+    *)
+      echo "Error: Unknown command '$cmd'" >&2
+      echo "" >&2
+      print_help >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
