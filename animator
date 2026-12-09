@@ -29,6 +29,7 @@ Commands:
   frames <project> [options] Extract PNG frames from a rendered video for visual QA
   list                       Show available projects and their artifacts (alias: ls)
   voices                     List supported narrator voice presets
+  say "<text>" [options]     Preview phonemes or synthesize a line with Kokoro (alias: pronounce)
   help                       Show this help message
 
 Examples:
@@ -476,6 +477,118 @@ Supported Kokoro-82M voice presets:
 EOF
 }
 
+print_say_help() {
+  cat <<'EOF'
+Usage:
+  ./animator say "<text>" [options]
+  ./animator pronounce "<text>" [options]
+
+Options:
+  --voice <preset>      Voice preset to use (default: male)
+  --speed <float>       Override speech speed (e.g. 0.90)
+  --phonemes-only       Print resolved IPA phonemes without generating audio
+  --play                Play the synthesized WAV using afplay
+  --out <path>          Output WAV path (default: /tmp/paper_animator_say.wav)
+  -h, --help            Show this help message
+EOF
+}
+
+cmd_say() {
+  if [[ $# -eq 0 ]]; then
+    print_say_help >&2
+    return 1
+  fi
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    print_say_help
+    return 0
+  fi
+
+  local text="$1"
+  shift
+
+  local voice_preset=""
+  local speed=""
+  local phonemes_only=0
+  local play_after=0
+  local out_wav="/tmp/paper_animator_say.wav"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h|--help)
+        print_say_help
+        return 0
+        ;;
+      --voice)
+        if [[ $# -lt 2 || "$2" == -* ]]; then
+          echo "Error: --voice requires a preset name." >&2
+          return 1
+        fi
+        voice_preset="$2"
+        shift 2
+        ;;
+      --speed)
+        if [[ $# -lt 2 || "$2" == -* ]]; then
+          echo "Error: --speed requires a numeric value." >&2
+          return 1
+        fi
+        speed="$2"
+        shift 2
+        ;;
+      --phonemes-only)
+        phonemes_only=1
+        shift
+        ;;
+      --play)
+        play_after=1
+        shift
+        ;;
+      --out)
+        if [[ $# -lt 2 || "$2" == -* ]]; then
+          echo "Error: --out requires a file path." >&2
+          return 1
+        fi
+        out_wav="$2"
+        shift 2
+        ;;
+      *)
+        echo "Error: Unknown option for say: $1" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    echo "Error: Virtual environment not found at $VENV_DIR. Run ./animator init first." >&2
+    return 1
+  fi
+
+  local args=(
+    --models-dir "$MODELS_DIR"
+    --say "$text"
+    --out "$out_wav"
+  )
+  if [[ -n "$voice_preset" ]]; then
+    args+=(--voice "$voice_preset")
+  fi
+  if [[ -n "$speed" ]]; then
+    args+=(--speed "$speed")
+  fi
+  if [[ "$phonemes_only" -eq 1 ]]; then
+    args+=(--phonemes-only)
+  fi
+
+  PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+    "$VENV_DIR/bin/python" -m engine.voice "${args[@]}"
+
+  if [[ "$play_after" -eq 1 && "$phonemes_only" -eq 0 && -f "$out_wav" ]]; then
+    if command -v afplay >/dev/null 2>&1; then
+      afplay "$out_wav"
+    else
+      echo "Warning: afplay not found; WAV saved at $out_wav" >&2
+    fi
+  fi
+}
+
 cmd_doctor() {
   if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
     echo "Usage: ./animator doctor"
@@ -585,6 +698,9 @@ main() {
       ;;
     voices)
       cmd_voices "$@"
+      ;;
+    say|pronounce)
+      cmd_say "$@"
       ;;
     doctor)
       cmd_doctor "$@"

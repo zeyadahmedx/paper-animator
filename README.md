@@ -44,6 +44,7 @@ Requires macOS with Python 3.10+ and [Homebrew](https://brew.sh) (used by `./ani
 ./animator frames <project> [options] # Extract PNG frames for QA (--silent, --voice [preset], --interval N, --open)
 ./animator list                       # List projects and rendered outputs
 ./animator voices                     # List Kokoro voice presets
+./animator say "<text>" [options]     # Preview phonemes or audition a line (--voice, --speed, --phonemes-only, --play)
 ```
 
 *Tip: activate `.venv` (`source .venv/bin/activate`) or symlink `./animator` to `~/.local/bin/animator` to run `animator` without `./`.*

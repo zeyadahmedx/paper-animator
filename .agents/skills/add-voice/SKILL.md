@@ -25,7 +25,7 @@ Synthesize Kokoro-82M narration for `projects/<project>/`, align scene durations
 3. Verify pronunciation & visual-audio sync:
    - Listen to key WAV beats in `projects/<project>/audio/<preset>/` (or sample the first/technical beats) with your file reader tool to catch mispronunciations (acronyms, model names, awkward pauses) or clipped onsets.
    - Extract beat midpoint PNGs via `./animator frames <project> --voice <preset> --out /tmp/pa_voiced_<project>` and inspect frames to confirm visual timing still fits longer/shorter spoken beats.
-   - If a phrase sounds unnatural, refine ONLY `tts_text` in `narration_script.py` (leave `caption` intact; avoid unnecessary em/en dashes), then re-run (`build.sh` uses SHA-256 caching so unchanged beats stay cached!).
+   - If a phrase sounds unnatural, refine ONLY `tts_text` in `narration_script.py` (leave `caption` intact; use `[word](/ipa/)`, `[pause:0.4]`, an optional `PRONUNCIATIONS` dict, or per-beat dict `speed` when needed; avoid unnecessary em/en dashes), audition it directly with `./animator say "<text>" --play`, then re-run (`build.sh` uses SHA-256 caching so unchanged beats stay cached!).
 4. Once draft QA passes, render high quality:
    - `./animator build <project> --hd --voice <preset>`
 5. Report clickable links to `<project>_<preset>.mp4` and `<project>_<preset>.srt`.

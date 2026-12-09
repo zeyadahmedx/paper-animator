@@ -12,6 +12,9 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 from kokoro_onnx import Kokoro
+from kokoro_onnx.tokenizer import Tokenizer
+
+from engine.pronunciation import build_speech_plan
 
 TARGET_SR = 24000
 
@@ -31,11 +34,15 @@ def normalize_beats(raw_beats: list[Any]) -> list[dict[str, Any]]:
     """Normalize tuple or dict beat entries into a uniform list of dicts."""
     normalized: list[dict[str, Any]] = []
     for item in raw_beats:
+        beat_speed: float | None = None
         if isinstance(item, dict):
             beat_id = str(item["id"])
             caption = str(item.get("caption", ""))
             tts = str(item.get("tts", caption))
             silent_dur = float(item.get("silent_duration", 3.0))
+            raw_speed = item.get("speed")
+            if raw_speed is not None:
+                beat_speed = float(raw_speed)
         elif isinstance(item, (tuple, list)):
             if len(item) == 4:
                 beat_id, caption, tts, silent_dur = item
@@ -56,6 +63,7 @@ def normalize_beats(raw_beats: list[Any]) -> list[dict[str, Any]]:
                 "caption": str(caption),
                 "tts": str(tts),
                 "silent_duration": float(silent_dur),
+                "speed": beat_speed,
             }
         )
     return normalized
@@ -129,6 +137,42 @@ def resolve_voice_settings(
     return resolved_spec, resolved_speed, lang
 
 
+def synthesize_plan(
+    kokoro: Kokoro,
+    plan: list[tuple[str, str | float]],
+    voice_style: np.ndarray,
+    speed: float,
+    lang: str,
+) -> tuple[np.ndarray, int]:
+    """Synthesize a speech plan of ('ipa', str) and ('pause', float) segments."""
+    chunks: list[np.ndarray] = []
+    sr = TARGET_SR
+    for kind, val in plan:
+        if kind == "pause":
+            n_samples = int(round(float(val) * sr))
+            if n_samples > 0:
+                chunks.append(np.zeros(n_samples, dtype=np.float32))
+        else:
+            samples, sr = kokoro.create(
+                str(val),
+                voice=voice_style,
+                speed=speed,
+                lang=lang,
+                is_phonemes=True,
+            )
+            chunks.append(np.asarray(samples, dtype=np.float32).flatten())
+    if not chunks:
+        return np.zeros(0, dtype=np.float32), sr
+    return np.concatenate(chunks), sr
+
+
+def _format_plan(plan: list[tuple[str, str | float]]) -> str:
+    return " ".join(
+        f"[pause:{float(val):.2f}s]" if kind == "pause" else str(val)
+        for kind, val in plan
+    )
+
+
 def synthesize_beats(
     raw_beats: list[Any],
     out_dir: Path,
@@ -137,6 +181,7 @@ def synthesize_beats(
     voice_spec: str | None = None,
     speed: float | None = None,
     force: bool = False,
+    pronunciations: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Synthesize cached 24 kHz WAV clips and write manifest.json."""
     onnx_path = models_dir / "kokoro-v1.0.onnx"
@@ -159,6 +204,7 @@ def synthesize_beats(
         except (json.JSONDecodeError, KeyError):
             old_entries = {}
 
+    tok = Tokenizer()
     kokoro: Kokoro | None = None
     voice_style: np.ndarray | None = None
     entries: list[dict[str, Any]] = []
@@ -166,8 +212,16 @@ def synthesize_beats(
     for idx, beat in enumerate(beats, start=1):
         beat_id = beat["id"]
         wav_path = out_dir / f"{beat_id}.wav"
+        beat_speed = float(beat["speed"]) if beat.get("speed") is not None else resolved_speed
+        plan = build_speech_plan(
+            beat["tts"],
+            tokenizer=tok,
+            lang=lang,
+            pronunciations=pronunciations,
+        )
+        plan_json = json.dumps(plan, ensure_ascii=False)
         digest = hashlib.sha256(
-            f"{beat['tts']}|{resolved_spec}|{resolved_speed:.3f}|{lang}".encode("utf-8")
+            f"{plan_json}|{resolved_spec}|{beat_speed:.3f}|{lang}".encode("utf-8")
         ).hexdigest()
 
         prev = old_entries.get(beat_id)
@@ -178,8 +232,12 @@ def synthesize_beats(
             if kokoro is None:
                 kokoro = Kokoro(str(onnx_path), str(voices_path))
                 voice_style = resolve_voice_style(kokoro, resolved_spec)
-            samples, sr = kokoro.create(
-                beat["tts"], voice=voice_style, speed=resolved_speed, lang=lang
+            samples, sr = synthesize_plan(
+                kokoro,
+                plan=plan,
+                voice_style=voice_style,
+                speed=beat_speed,
+                lang=lang,
             )
             cleaned = condition_audio(samples, sr)
             sf.write(str(wav_path), cleaned, sr, subtype="PCM_16")
@@ -192,6 +250,8 @@ def synthesize_beats(
                 "id": beat_id,
                 "caption": beat["caption"],
                 "tts": beat["tts"],
+                "phonemes": _format_plan(plan),
+                "speed": beat_speed,
                 "wav": str(wav_path.resolve()),
                 "duration": dur,
                 "sha256": digest,
@@ -209,16 +269,78 @@ def synthesize_beats(
     return manifest
 
 
+def say_text(
+    text: str,
+    models_dir: Path,
+    preset: str | None = None,
+    voice_spec: str | None = None,
+    speed: float | None = None,
+    phonemes_only: bool = False,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Phonemize and optionally synthesize a single utterance for quick auditioning."""
+    resolved_spec, resolved_speed, lang = resolve_voice_settings(preset, voice_spec, speed)
+    tok = Tokenizer()
+    plan = build_speech_plan(text, tokenizer=tok, lang=lang)
+    phonemes_str = _format_plan(plan)
+    print(f"Phonemes ({lang}): {phonemes_str}")
+
+    if phonemes_only:
+        return {"phonemes": phonemes_str, "plan": plan}
+
+    onnx_path = models_dir / "kokoro-v1.0.onnx"
+    voices_path = models_dir / "voices-v1.0.bin"
+    if not onnx_path.exists() or not voices_path.exists():
+        raise FileNotFoundError(
+            f"Kokoro model files not found in {models_dir}. Run ./animator init first."
+        )
+
+    target = (out_path or Path("/tmp/paper_animator_say.wav")).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    kokoro = Kokoro(str(onnx_path), str(voices_path))
+    voice_style = resolve_voice_style(kokoro, resolved_spec)
+    samples, sr = synthesize_plan(
+        kokoro,
+        plan=plan,
+        voice_style=voice_style,
+        speed=resolved_speed,
+        lang=lang,
+    )
+    cleaned = condition_audio(samples, sr)
+    sf.write(str(target), cleaned, sr, subtype="PCM_16")
+    dur = float(len(cleaned) / sr)
+    print(f"Saved: {target} ({dur:.2f}s)")
+    return {"phonemes": phonemes_str, "plan": plan, "wav": str(target), "duration": dur}
+
+
 def _load_script_and_run() -> None:
     parser = argparse.ArgumentParser(description="Synthesize project narration with Kokoro-82M.")
-    parser.add_argument("--script", required=True, help="Path to narration_script.py")
-    parser.add_argument("--out-dir", required=True, help="Output directory for WAVs and manifest.json")
+    parser.add_argument("--script", default=None, help="Path to narration_script.py")
+    parser.add_argument("--out-dir", default=None, help="Output directory for WAVs and manifest.json")
     parser.add_argument("--models-dir", required=True, help="Directory with kokoro-v1.0.onnx and voices-v1.0.bin")
     parser.add_argument("--voice", default=DEFAULT_PRESET, help=f"Voice preset ({', '.join(VOICE_PRESETS)})")
     parser.add_argument("--voice-spec", default=None, help="Override raw Kokoro voice spec")
     parser.add_argument("--speed", type=float, default=None, help="Override speech speed")
     parser.add_argument("--force", action="store_true", help="Re-synthesize all beats")
+    parser.add_argument("--say", default=None, help="Audition a single text string")
+    parser.add_argument("--phonemes-only", action="store_true", help="Print resolved IPA phonemes without audio")
+    parser.add_argument("--out", default=None, help="Output WAV path for --say mode")
     args = parser.parse_args()
+
+    if args.say is not None:
+        say_text(
+            text=args.say,
+            models_dir=Path(args.models_dir).resolve(),
+            preset=args.voice,
+            voice_spec=args.voice_spec,
+            speed=args.speed,
+            phonemes_only=args.phonemes_only,
+            out_path=Path(args.out) if args.out else None,
+        )
+        return
+
+    if not args.script or not args.out_dir:
+        parser.error("--script and --out-dir are required unless --say is used.")
 
     script_path = Path(args.script).resolve()
     spec = importlib.util.spec_from_file_location("narration_script", script_path)
@@ -229,6 +351,7 @@ def _load_script_and_run() -> None:
     beats = getattr(mod, "BEATS", None)
     if not beats:
         raise ValueError(f"{script_path} must define a non-empty BEATS list.")
+    pronunciations = getattr(mod, "PRONUNCIATIONS", None)
 
     manifest = synthesize_beats(
         raw_beats=beats,
@@ -238,6 +361,7 @@ def _load_script_and_run() -> None:
         voice_spec=args.voice_spec,
         speed=args.speed,
         force=args.force,
+        pronunciations=pronunciations,
     )
     total = sum(float(b["duration"]) for b in manifest["beats"])
     print(f"Total voiced audio across {len(manifest['beats'])} beats: {total:.1f}s")
