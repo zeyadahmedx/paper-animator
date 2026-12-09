@@ -12,6 +12,97 @@ ROOT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
 VENV_DIR="${PAPER_ANIMATOR_VENV:-$ROOT_DIR/.venv}"
 TINYTEX_DIR="${PAPER_ANIMATOR_TINYTEX:-$ROOT_DIR/.tinytex}"
 MODELS_DIR="${PAPER_ANIMATOR_MODELS:-$ROOT_DIR/models}"
+GITHUB_REPO="${PAPER_ANIMATOR_REPO:-zeyadahmedx/paper-animator}"
+UPDATE_CACHE_FILE="${PAPER_ANIMATOR_UPDATE_CACHE:-${TMPDIR:-/tmp}/paper_animator_update_check}"
+UPDATE_CHECK_TTL="${PAPER_ANIMATOR_UPDATE_TTL:-86400}"
+
+current_version() {
+  if [[ -f "$ROOT_DIR/VERSION" ]]; then
+    local raw
+    raw="$(tr -d ' \t\r\n' < "$ROOT_DIR/VERSION")"
+    raw="${raw#v}"
+    if [[ -n "$raw" ]]; then
+      echo "$raw"
+      return 0
+    fi
+  fi
+  echo "0.0.0"
+}
+
+version_gt() {
+  local a="${1#v}"
+  local b="${2#v}"
+  a="${a%%-*}"
+  b="${b%%-*}"
+  local a1="" a2="" a3="" b1="" b2="" b3=""
+  IFS=. read -r a1 a2 a3 <<< "$a"
+  IFS=. read -r b1 b2 b3 <<< "$b"
+  a1="${a1:-0}"; a2="${a2:-0}"; a3="${a3:-0}"
+  b1="${b1:-0}"; b2="${b2:-0}"; b3="${b3:-0}"
+  [[ "$a1$a2$a3$b1$b2$b3" =~ ^[0-9]+$ ]] || return 1
+  a1=$((10#$a1)); a2=$((10#$a2)); a3=$((10#$a3))
+  b1=$((10#$b1)); b2=$((10#$b2)); b3=$((10#$b3))
+  (( a1 > b1 )) && return 0
+  (( a1 < b1 )) && return 1
+  (( a2 > b2 )) && return 0
+  (( a2 < b2 )) && return 1
+  (( a3 > b3 )) && return 0
+  return 1
+}
+
+fetch_latest_version() {
+  command -v curl >/dev/null 2>&1 || return 1
+  local json tag
+  json="$(curl -fsSL --connect-timeout 1 --max-time 2 \
+    -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$GITHUB_REPO/releases/latest" 2>/dev/null || true)"
+  [[ -n "$json" ]] || return 1
+  tag="$(printf '%s\n' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  tag="${tag#v}"
+  [[ -n "$tag" ]] || return 1
+  echo "$tag"
+}
+
+get_latest_version() {
+  local force="${1:-0}"
+  if [[ "$force" != "1" && "${PAPER_ANIMATOR_NO_UPDATE_CHECK:-0}" == "1" ]]; then
+    return 1
+  fi
+
+  local now
+  now="$(date +%s)"
+  if [[ "$force" != "1" && -f "$UPDATE_CACHE_FILE" ]]; then
+    local cached_ts="" cached_ver=""
+    read -r cached_ts cached_ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
+    if [[ "$cached_ts" =~ ^[0-9]+$ ]] && [[ -n "$cached_ver" ]] && (( now - cached_ts < UPDATE_CHECK_TTL )); then
+      echo "${cached_ver#v}"
+      return 0
+    fi
+  fi
+
+  local latest
+  latest="$(fetch_latest_version || true)"
+  if [[ -n "$latest" ]]; then
+    printf '%s %s\n' "$now" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+    echo "$latest"
+    return 0
+  fi
+  return 1
+}
+
+maybe_notify_update() {
+  if [[ "${PAPER_ANIMATOR_NO_UPDATE_CHECK:-0}" == "1" ]]; then
+    return 0
+  fi
+  local cur latest
+  cur="$(current_version)"
+  latest="$(get_latest_version 0 || true)"
+  if [[ -n "$latest" ]] && version_gt "$latest" "$cur"; then
+    echo "" >&2
+    echo "Update available: v$cur -> v$latest" >&2
+    echo "Run './animator update' or visit https://github.com/$GITHUB_REPO/releases/latest" >&2
+  fi
+}
 
 print_help() {
   cat <<'EOF'
@@ -30,6 +121,8 @@ Commands:
   list                       Show available projects and their artifacts (alias: ls)
   voices                     List supported narrator voice presets
   say "<text>" [options]     Preview phonemes or synthesize a line with Kokoro (alias: pronounce)
+  update [--check]           Check for and install updates from GitHub
+  version                    Show installed paper-animator version (--version)
   help                       Show this help message
 
 Examples:
@@ -122,6 +215,8 @@ EOF
     echo "==> Rendering bundled example-demo..."
     cmd_build example-demo --draft --silent
   fi
+
+  maybe_notify_update || true
 }
 
 cmd_new() {
@@ -251,6 +346,8 @@ cmd_build() {
       open "$out_mp4"
     fi
   fi
+
+  maybe_notify_update || true
 }
 
 cmd_demo() {
@@ -589,6 +686,98 @@ cmd_say() {
   fi
 }
 
+cmd_version() {
+  echo "paper-animator v$(current_version)"
+}
+
+print_update_help() {
+  cat <<'EOF'
+Usage:
+  ./animator update [--check]
+
+Checks GitHub Releases for a newer version of paper-animator and pulls updates
+when installed from a Git clone.
+
+Options:
+  --check               Check for updates without modifying local files
+  -h, --help            Show this help message
+EOF
+}
+
+cmd_update() {
+  local check_only=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --check)
+        check_only=1
+        shift
+        ;;
+      -h|--help)
+        print_update_help
+        return 0
+        ;;
+      *)
+        echo "Error: Unknown option for update: $1" >&2
+        return 1
+        ;;
+    esac
+  done
+
+  local cur latest
+  cur="$(current_version)"
+  latest="$(get_latest_version 1 || true)"
+  if [[ -z "$latest" ]]; then
+    echo "Error: Could not reach GitHub Releases ($GITHUB_REPO). Check your connection and try again." >&2
+    return 1
+  fi
+
+  if [[ "$check_only" -eq 1 ]]; then
+    if version_gt "$latest" "$cur"; then
+      echo "Update available: v$cur -> v$latest"
+      echo "Run './animator update' or visit https://github.com/$GITHUB_REPO/releases/latest"
+    else
+      echo "paper-animator is up to date (v$cur)."
+    fi
+    return 0
+  fi
+
+  if ! version_gt "$latest" "$cur"; then
+    echo "paper-animator is already up to date (v$cur)."
+    return 0
+  fi
+
+  if [[ ! -d "$ROOT_DIR/.git" ]]; then
+    echo "Update available: v$cur -> v$latest"
+    echo "This installation was downloaded without Git, so it cannot self-update."
+    echo "Download the latest release at: https://github.com/$GITHUB_REPO/releases/latest"
+    echo "Or clone with Git for one-command updates: git clone https://github.com/$GITHUB_REPO.git"
+    return 0
+  fi
+
+  if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
+    echo "Error: Local uncommitted changes detected in $ROOT_DIR." >&2
+    echo "Commit or stash your changes before running './animator update'." >&2
+    return 1
+  fi
+
+  local req_before setup_before req_after setup_after
+  req_before="$(shasum -a 256 "$ROOT_DIR/requirements.txt" 2>/dev/null || true)"
+  setup_before="$(shasum -a 256 "$ROOT_DIR/scripts/setup.sh" 2>/dev/null || true)"
+
+  echo "==> Updating paper-animator (v$cur -> v$latest)..."
+  git -C "$ROOT_DIR" pull --ff-only
+
+  printf '%s %s\n' "$(date +%s)" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+  echo "Updated to paper-animator v$(current_version)."
+
+  req_after="$(shasum -a 256 "$ROOT_DIR/requirements.txt" 2>/dev/null || true)"
+  setup_after="$(shasum -a 256 "$ROOT_DIR/scripts/setup.sh" 2>/dev/null || true)"
+  if [[ "$req_before" != "$req_after" || "$setup_before" != "$setup_after" ]]; then
+    echo "==> Dependencies or setup changed; refreshing local toolchain..."
+    "$ROOT_DIR/scripts/setup.sh"
+  fi
+}
+
 cmd_doctor() {
   if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
     echo "Usage: ./animator doctor"
@@ -603,6 +792,24 @@ cmd_doctor() {
   else
     echo "[missing] macOS (detected $(uname -s); paper-animator supports macOS only)"
     missing=1
+  fi
+
+  # 1b. Version & update check (informational)
+  local cur latest
+  cur="$(current_version)"
+  if [[ "${PAPER_ANIMATOR_NO_UPDATE_CHECK:-0}" == "1" ]]; then
+    echo "[ok]      paper-animator v$cur (update check disabled)"
+  else
+    latest="$(get_latest_version 0 || true)"
+    if [[ -n "$latest" ]]; then
+      if version_gt "$latest" "$cur"; then
+        echo "[update]  paper-animator v$cur (latest: v$latest; run ./animator update)"
+      else
+        echo "[ok]      paper-animator v$cur (up to date)"
+      fi
+    else
+      echo "[ok]      paper-animator v$cur (offline; update check skipped)"
+    fi
   fi
 
   # 2. Native C dependencies for Manim (pkg-config, cairo, pango)
@@ -701,6 +908,12 @@ main() {
       ;;
     say|pronounce)
       cmd_say "$@"
+      ;;
+    update)
+      cmd_update "$@"
+      ;;
+    version|-v|--version)
+      cmd_version
       ;;
     doctor)
       cmd_doctor "$@"

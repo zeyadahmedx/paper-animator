@@ -1,5 +1,7 @@
 # paper-animator
 
+[![Latest Release](https://img.shields.io/github/v/release/zeyadahmedx/paper-animator)](https://github.com/zeyadahmedx/paper-animator/releases/latest)
+
 Turn academic papers, LaTeX, figures, and code into 3Blue1Brown-style Manim videos with optional Kokoro-82M voiceover on macOS.
 
 <p align="center">
@@ -45,9 +47,15 @@ Requires macOS with Python 3.10+ and [Homebrew](https://brew.sh) (used by `./ani
 ./animator list                       # List projects and rendered outputs
 ./animator voices                     # List Kokoro voice presets
 ./animator say "<text>" [options]     # Preview phonemes or audition a line (--voice, --speed, --phonemes-only, --play)
+./animator update [--check]           # Check for and install updates from GitHub Releases
+./animator --version                  # Print installed version
 ```
 
 *Tip: activate `.venv` (`source .venv/bin/activate`) or symlink `./animator` to `~/.local/bin/animator` to run `animator` without `./`.*
+
+## Updating
+
+`./animator` checks GitHub Releases at most once every 24 hours and prints a notice when a newer release is available (set `PAPER_ANIMATOR_NO_UPDATE_CHECK=1` to disable). Run `./animator update` to pull new releases, or click **Watch → Custom → Releases** on GitHub to get email notifications.
 
 ## Voice Presets
 
