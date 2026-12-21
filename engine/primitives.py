@@ -252,23 +252,69 @@ def make_bypass_arrow(
     tip_length: float = 0.15,
     tip_width: float = 0.095,
 ) -> TipableVMobject:
-    """Build a rounded bypass arrow routed cleanly below formulas."""
+    """Build a smooth rounded bypass arrow routed cleanly around diagrams.
+
+    Uses quarter-circle cubic Bezier corners (k = 0.55228475) and clamps the
+    corner radius so short horizontal or vertical spans never self-intersect.
+    """
+    dx = float(x1 - x0)
+    sign_x = 1.0 if dx >= 0.0 else -1.0
+    sign_y = -1.0 if y_bus <= min(y0, y1) else 1.0
+
+    avail_x = abs(dx) / 2.0
+    avail_y0 = abs(y0 - y_bus)
+    avail_y1 = abs(y1 - y_bus)
+    r = max(0.0, min(float(radius), avail_x, avail_y0 * 0.45, avail_y1 * 0.45))
+
+    # Exact cubic Bezier approximation for a 90-degree circular arc.
+    k = 0.55228475 * r
+
     p = TipableVMobject(stroke_color=color, stroke_width=stroke_width)
     p.start_new_path(np.array([x0, y0, 0.0]))
-    p.add_line_to(np.array([x0, y_bus + radius, 0.0]))
-    p.add_cubic_bezier_curve_to(
-        np.array([x0, y_bus, 0.0]),
-        np.array([x0, y_bus, 0.0]),
-        np.array([x0 + radius, y_bus, 0.0]),
-    )
-    p.add_line_to(np.array([x1 - radius, y_bus, 0.0]))
-    p.add_cubic_bezier_curve_to(
-        np.array([x1, y_bus, 0.0]),
-        np.array([x1, y_bus, 0.0]),
-        np.array([x1, y_bus + radius, 0.0]),
-    )
-    p.add_line_to(np.array([x1, y1, 0.0]))
-    p.add_tip(tip_shape=ArrowTriangleFilledTip, tip_length=tip_length, tip_width=tip_width)
+    if r > 1e-4:
+        p.add_line_to(np.array([x0, y_bus - sign_y * r, 0.0]))
+        p.add_cubic_bezier_curve_to(
+            np.array([x0, y_bus - sign_y * (r - k), 0.0]),
+            np.array([x0 + sign_x * (r - k), y_bus, 0.0]),
+            np.array([x0 + sign_x * r, y_bus, 0.0]),
+        )
+        p.add_line_to(np.array([x1 - sign_x * r, y_bus, 0.0]))
+        p.add_cubic_bezier_curve_to(
+            np.array([x1 - sign_x * (r - k), y_bus, 0.0]),
+            np.array([x1, y_bus - sign_y * (r - k), 0.0]),
+            np.array([x1, y_bus - sign_y * r, 0.0]),
+        )
+    else:
+        p.add_line_to(np.array([x0, y_bus, 0.0]))
+        p.add_line_to(np.array([x1, y_bus, 0.0]))
+    end_leg = abs(y1 - (y_bus - sign_y * r))
+    tl = max(0.0, float(tip_length))
+    tw = max(0.0, float(tip_width))
+    if end_leg > 0.0 and tl > 0.45 * end_leg:
+        scale = (0.45 * end_leg) / tl
+        tl *= scale
+        tw *= scale
+
+    has_tip = tl > 1e-6 and tw > 1e-6
+    shaft_y1 = y1 + sign_y * tl if has_tip else y1
+    p.add_line_to(np.array([x1, shaft_y1, 0.0]))
+
+    if has_tip:
+        # Place the tip explicitly instead of p.add_tip(), because Manim's
+        # reset_endpoints_based_on_tip() rotates the entire multi-segment path.
+        tip = ArrowTriangleFilledTip(
+            length=tl,
+            width=tw,
+            fill_color=color,
+            fill_opacity=1.0,
+            stroke_color=color,
+            stroke_width=0.0,
+        )
+        # ArrowTriangleFilledTip points LEFT (-x) by default.
+        angle = (-np.pi / 2.0) if sign_y < 0.0 else (np.pi / 2.0)
+        tip.rotate(angle)
+        tip.move_to(np.array([x1, y1 + sign_y * (tl / 2.0), 0.0]))
+        p.add(tip)
     return p
 
 
