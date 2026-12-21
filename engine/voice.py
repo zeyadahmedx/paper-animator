@@ -6,17 +6,20 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
+import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import soundfile as sf
-from kokoro_onnx import Kokoro
-from kokoro_onnx.tokenizer import Tokenizer
+from engine.pronunciation import build_speech_plan, validate_tts_text
 
-from engine.pronunciation import build_speech_plan
+if TYPE_CHECKING:
+    import numpy as np
+    from kokoro_onnx import Kokoro
 
 TARGET_SR = 24000
+MAX_SPEED = 3.0
+_SAFE_BEAT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 VOICE_PRESETS: dict[str, tuple[str, float]] = {
     "male": ("am_michael:0.70,am_echo:0.30", 0.95),
@@ -69,8 +72,58 @@ def normalize_beats(raw_beats: list[Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+def list_voice_presets() -> dict[str, tuple[str, float]]:
+    """Return a copy of available voice presets mapping name -> (voice_spec, default_speed)."""
+    return dict(VOICE_PRESETS)
+
+
+def validate_beats(raw_beats: list[Any]) -> list[str]:
+    """Validate raw BEATS entries and return a list of human-readable issues."""
+    issues: list[str] = []
+    if not isinstance(raw_beats, (list, tuple)) or len(raw_beats) == 0:
+        return ["BEATS must be a non-empty list."]
+
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_beats, start=1):
+        try:
+            beat = normalize_beats([item])[0]
+        except (KeyError, TypeError, ValueError) as exc:
+            issues.append(f"Beat #{idx}: invalid entry ({exc}).")
+            continue
+
+        beat_id = beat["id"].strip()
+        label = beat_id if beat_id else f"#{idx}"
+        if not beat_id or beat_id in {".", ".."} or not _SAFE_BEAT_ID_RE.match(beat_id):
+            issues.append(
+                f"Beat #{idx} ({beat['id']!r}): id must be non-empty and contain only [A-Za-z0-9._-]."
+            )
+        elif beat_id in seen_ids:
+            issues.append(f"Beat #{idx} ({beat_id!r}): duplicate beat id.")
+        else:
+            seen_ids.add(beat_id)
+
+        silent_dur = beat["silent_duration"]
+        if not math.isfinite(silent_dur) or silent_dur <= 0.0:
+            issues.append(f"Beat {label}: silent_duration must be a finite number > 0 (got {silent_dur}).")
+
+        beat_speed = beat.get("speed")
+        if beat_speed is not None and (
+            not math.isfinite(beat_speed) or beat_speed <= 0.0 or beat_speed > MAX_SPEED
+        ):
+            issues.append(
+                f"Beat {label}: speed must be finite and in (0, {MAX_SPEED:.1f}] (got {beat_speed})."
+            )
+
+        for warning in validate_tts_text(beat["tts"]):
+            issues.append(f"Beat {label}: {warning}")
+
+    return issues
+
+
 def parse_voice_spec(spec: str) -> list[tuple[str, float]]:
     """Parse 'voice_a:0.65,voice_b:0.35' into normalized (name, weight) pairs."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Voice spec must be a non-empty string.")
     parts: list[tuple[str, float]] = []
     for chunk in spec.split(","):
         chunk = chunk.strip()
@@ -78,17 +131,31 @@ def parse_voice_spec(spec: str) -> list[tuple[str, float]]:
             continue
         if ":" in chunk:
             name, raw_w = chunk.split(":", 1)
-            parts.append((name.strip(), float(raw_w)))
+            name = name.strip()
+            raw_w = raw_w.strip()
+            if not name:
+                raise ValueError(f"Empty voice name in voice spec: {spec!r}")
+            try:
+                weight = float(raw_w)
+            except ValueError as exc:
+                raise ValueError(f"Invalid weight {raw_w!r} for voice {name!r} in {spec!r}") from exc
+            if not math.isfinite(weight) or weight < 0.0:
+                raise ValueError(f"Voice weight must be finite and >= 0 for {name!r} in {spec!r}")
+            parts.append((name, weight))
         else:
             parts.append((chunk, 1.0))
+    if not parts:
+        raise ValueError(f"Voice spec contains no voices: {spec!r}")
     total = sum(w for _, w in parts)
-    if total <= 0:
-        raise ValueError(f"Voice weights must sum to > 0: {spec}")
+    if total <= 0.0:
+        raise ValueError(f"Voice weights must sum to > 0: {spec!r}")
     return [(name, w / total) for name, w in parts]
 
 
 def resolve_voice_style(kokoro: Kokoro, spec: str) -> np.ndarray:
     """Resolve a single or blended Kokoro voice style tensor."""
+    import numpy as np
+
     parts = parse_voice_spec(spec)
     styles = [(kokoro.get_voice_style(name), w) for name, w in parts]
     min_len = min(s.shape[0] for s, _ in styles)
@@ -106,6 +173,8 @@ def condition_audio(
     peak: float = 0.92,
 ) -> np.ndarray:
     """Apply smooth onset ramp, peak normalization, and head/tail padding."""
+    import numpy as np
+
     y = np.asarray(audio, dtype=np.float32).flatten()
     if y.size == 0:
         return y
@@ -131,8 +200,17 @@ def resolve_voice_settings(
         valid = ", ".join(sorted(VOICE_PRESETS))
         raise ValueError(f"Unknown voice preset '{preset_key}'. Valid presets: {valid}")
     default_spec, default_speed = VOICE_PRESETS[preset_key]
-    resolved_spec = voice_spec if voice_spec else default_spec
-    resolved_speed = float(speed) if speed is not None else default_speed
+    if voice_spec:
+        parse_voice_spec(voice_spec)
+        resolved_spec = voice_spec
+    else:
+        resolved_spec = default_spec
+    if speed is not None:
+        resolved_speed = float(speed)
+        if not math.isfinite(resolved_speed) or resolved_speed <= 0.0 or resolved_speed > MAX_SPEED:
+            raise ValueError(f"Speed must be finite and in (0, {MAX_SPEED:.1f}] (got {speed}).")
+    else:
+        resolved_speed = default_speed
     lang = "en-gb" if preset_key.startswith("british-") else "en-us"
     return resolved_spec, resolved_speed, lang
 
@@ -145,6 +223,8 @@ def synthesize_plan(
     lang: str,
 ) -> tuple[np.ndarray, int]:
     """Synthesize a speech plan of ('ipa', str) and ('pause', float) segments."""
+    import numpy as np
+
     chunks: list[np.ndarray] = []
     sr = TARGET_SR
     for kind, val in plan:
@@ -184,6 +264,10 @@ def synthesize_beats(
     pronunciations: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Synthesize cached 24 kHz WAV clips and write manifest.json."""
+    import soundfile as sf
+    from kokoro_onnx import Kokoro
+    from kokoro_onnx.tokenizer import Tokenizer
+
     onnx_path = models_dir / "kokoro-v1.0.onnx"
     voices_path = models_dir / "voices-v1.0.bin"
     if not onnx_path.exists() or not voices_path.exists():
@@ -279,6 +363,10 @@ def say_text(
     out_path: Path | None = None,
 ) -> dict[str, Any]:
     """Phonemize and optionally synthesize a single utterance for quick auditioning."""
+    import soundfile as sf
+    from kokoro_onnx import Kokoro
+    from kokoro_onnx.tokenizer import Tokenizer
+
     resolved_spec, resolved_speed, lang = resolve_voice_settings(preset, voice_spec, speed)
     tok = Tokenizer()
     plan = build_speech_plan(text, tokenizer=tok, lang=lang)

@@ -104,6 +104,48 @@ maybe_notify_update() {
   fi
 }
 
+sha256_file() {
+  local file="$1"
+  [[ -f "$file" ]] || return 1
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$file" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+resolve_tinytex_bin() {
+  local tdir="$1"
+  if [[ -d "$tdir/bin/universal-darwin" ]]; then
+    echo "$tdir/bin/universal-darwin"
+    return 0
+  fi
+  if [[ -d "$tdir/bin" ]]; then
+    local candidate
+    for candidate in "$tdir"/bin/*; do
+      if [[ -d "$candidate" && -x "$candidate/dvisvgm" ]]; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+resolve_python_bin() {
+  if [[ -x "$VENV_DIR/bin/python" ]]; then
+    echo "$VENV_DIR/bin/python"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+    return 0
+  fi
+  return 1
+}
+
 print_help() {
   cat <<'EOF'
 paper-animator CLI: plug-and-play Manim + Kokoro-82M workflow for macOS
@@ -117,6 +159,7 @@ Commands:
   new <project>              Create context/<project>/ for paper inputs
   demo [build options]       Render the bundled example-demo project
   build <project> [options]  Render a project (alias: render)
+  validate <project>         Validate narration_script.py and animation.py (alias: check)
   frames <project> [options] Extract PNG frames from a rendered video for visual QA
   list                       Show available projects and their artifacts (alias: ls)
   voices                     List supported narrator voice presets
@@ -129,7 +172,20 @@ Examples:
   ./animator init
   ./animator demo --open
   ./animator new my-paper
+  ./animator validate my-paper
   ./animator build my-paper --hd --voice female --open
+EOF
+}
+
+print_validate_help() {
+  cat <<'EOF'
+Usage:
+  ./animator validate <project>
+  ./animator check <project>
+
+Validates projects/<project>/narration_script.py (BEATS, optional PRONUNCIATIONS,
+and engine.voice.validate_beats when available) and parses projects/<project>/animation.py
+with Python AST to verify syntax and that MainScene subclasses PaperScene or Scene.
 EOF
 }
 
@@ -343,7 +399,11 @@ cmd_build() {
       out_mp4="$ROOT_DIR/projects/$project/${project}_silent.mp4"
     fi
     if [[ -f "$out_mp4" ]]; then
-      open "$out_mp4"
+      if command -v open >/dev/null 2>&1; then
+        open "$out_mp4"
+      else
+        echo "Warning: 'open' command not found; output saved at $out_mp4" >&2
+      fi
     fi
   fi
 
@@ -356,6 +416,213 @@ cmd_demo() {
     return 0
   fi
   cmd_build example-demo "$@"
+}
+
+cmd_validate() {
+  if [[ $# -eq 0 ]]; then
+    print_validate_help >&2
+    return 1
+  fi
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    print_validate_help
+    return 0
+  fi
+
+  local project="$1"
+  if [[ "$project" == -* ]]; then
+    echo "Error: Expected <project> name before option '$project'." >&2
+    return 1
+  fi
+  shift
+  if [[ $# -gt 0 ]]; then
+    echo "Error: Unknown option for validate: $1" >&2
+    return 1
+  fi
+
+  local proj_dir="$ROOT_DIR/projects/$project"
+  local script_file="$proj_dir/narration_script.py"
+  local scene_file="$proj_dir/animation.py"
+
+  local py_bin
+  py_bin="$(resolve_python_bin || true)"
+  if [[ -z "$py_bin" ]]; then
+    echo "Error: python3 not found. Install Python 3 or run ./animator init." >&2
+    return 1
+  fi
+
+  PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}" "$py_bin" - "$project" "$proj_dir" "$script_file" "$scene_file" <<'PY'
+import ast
+import importlib.util
+import sys
+from pathlib import Path
+
+project, proj_dir_str, script_str, scene_str = sys.argv[1:5]
+proj_dir = Path(proj_dir_str)
+script_path = Path(script_str)
+scene_path = Path(scene_str)
+
+errors: list[str] = []
+warnings: list[str] = []
+beat_count: int | None = None
+
+if not proj_dir.is_dir():
+    print(f"[error]   Project directory not found: {proj_dir}", file=sys.stderr)
+    sys.exit(1)
+
+# 1. Validate narration_script.py
+if not script_path.is_file():
+    errors.append(f"Missing narration script: {script_path}")
+else:
+    script_source = None
+    try:
+        script_source = script_path.read_text(encoding="utf-8")
+        ast.parse(script_source, filename=str(script_path))
+    except SyntaxError as exc:
+        errors.append(f"narration_script.py syntax error (line {exc.lineno}): {exc.msg}")
+        script_source = None
+    except OSError as exc:
+        errors.append(f"Could not read narration_script.py: {exc}")
+        script_source = None
+
+    if script_source is not None:
+        mod = None
+        try:
+            spec = importlib.util.spec_from_file_location("narration_script", script_path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError("could not create module spec")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception as exc:
+            errors.append(f"Failed to load narration_script.py: {exc}")
+
+        if mod is not None:
+            beats = getattr(mod, "BEATS", None)
+            if beats is None:
+                errors.append("narration_script.py must define BEATS.")
+            elif not isinstance(beats, (list, tuple)):
+                errors.append(f"BEATS must be a list or tuple (got {type(beats).__name__}).")
+            elif len(beats) == 0:
+                errors.append("BEATS must not be empty.")
+            else:
+                beat_count = len(beats)
+                validate_beats = None
+                try:
+                    from engine.voice import validate_beats as _vb
+                    validate_beats = _vb
+                except Exception:
+                    validate_beats = None
+
+                if validate_beats is not None:
+                    try:
+                        issues = validate_beats(list(beats))
+                        for issue in issues:
+                            errors.append(f"BEATS: {issue}")
+                    except Exception as exc:
+                        errors.append(f"BEATS validation failed: {exc}")
+                else:
+                    # Fallback checks when engine.voice.validate_beats is unavailable.
+                    seen_ids: set[str] = set()
+                    for idx, item in enumerate(beats, start=1):
+                        if isinstance(item, dict):
+                            if "id" not in item:
+                                errors.append(f"BEATS[{idx}]: dict beat missing 'id'.")
+                                continue
+                            bid = str(item["id"])
+                            dur = item.get("silent_duration", 3.0)
+                        elif isinstance(item, (tuple, list)):
+                            if len(item) not in (2, 3, 4):
+                                errors.append(f"BEATS[{idx}]: unsupported tuple length {len(item)} (expected 2-4).")
+                                continue
+                            bid = str(item[0])
+                            dur = item[3] if len(item) == 4 else 3.0
+                        else:
+                            errors.append(f"BEATS[{idx}]: unsupported entry type {type(item).__name__}.")
+                            continue
+                        if not bid.strip():
+                            errors.append(f"BEATS[{idx}]: beat id must not be empty.")
+                        elif bid in seen_ids:
+                            errors.append(f"BEATS[{idx}]: duplicate beat id '{bid}'.")
+                        seen_ids.add(bid)
+                        try:
+                            if float(dur) <= 0:
+                                errors.append(f"BEATS[{idx}] ({bid}): silent_duration must be > 0 (got {dur}).")
+                        except (TypeError, ValueError):
+                            errors.append(f"BEATS[{idx}] ({bid}): invalid silent_duration {dur!r}.")
+
+            pronunciations = getattr(mod, "PRONUNCIATIONS", None)
+            if pronunciations is not None:
+                if not isinstance(pronunciations, dict):
+                    errors.append(
+                        f"PRONUNCIATIONS must be a dict[str, str] (got {type(pronunciations).__name__})."
+                    )
+                else:
+                    for key, val in pronunciations.items():
+                        if not isinstance(key, str) or not isinstance(val, str):
+                            errors.append(
+                                f"PRONUNCIATIONS entry ({key!r}: {val!r}) must map str -> str."
+                            )
+                        elif not key.strip() or not val.strip():
+                            warnings.append(
+                                f"PRONUNCIATIONS contains empty key or value: ({key!r}: {val!r})."
+                            )
+
+# 2. Validate animation.py via AST
+scene_ok = False
+if not scene_path.is_file():
+    errors.append(f"Missing animation scene: {scene_path}")
+else:
+    try:
+        tree = ast.parse(scene_path.read_text(encoding="utf-8"), filename=str(scene_path))
+    except SyntaxError as exc:
+        errors.append(f"animation.py syntax error (line {exc.lineno}): {exc.msg}")
+    except OSError as exc:
+        errors.append(f"Could not read animation.py: {exc}")
+    else:
+        main_scene = None
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "MainScene":
+                main_scene = node
+                break
+        if main_scene is None:
+            errors.append("animation.py must define a top-level class MainScene.")
+        else:
+            def _base_name(expr: ast.expr) -> str:
+                if isinstance(expr, ast.Name):
+                    return expr.id
+                if isinstance(expr, ast.Attribute):
+                    return expr.attr
+                return ""
+
+            bases = [_base_name(b) for b in main_scene.bases]
+            if any(b in ("PaperScene", "Scene") for b in bases):
+                scene_ok = True
+            else:
+                found = ", ".join(b for b in bases if b) or "none"
+                errors.append(
+                    f"MainScene must subclass PaperScene or Scene (found bases: {found})."
+                )
+            has_construct = any(
+                isinstance(n, ast.FunctionDef) and n.name == "construct"
+                for n in main_scene.body
+            )
+            if not has_construct:
+                warnings.append("MainScene does not define a construct(self) method.")
+
+for warn in warnings:
+    print(f"[warn]    {warn}", file=sys.stderr)
+
+if errors:
+    for err in errors:
+        print(f"[error]   {err}", file=sys.stderr)
+    print(f"\nValidation failed for '{project}' ({len(errors)} error(s)).", file=sys.stderr)
+    sys.exit(1)
+
+beat_info = f"{beat_count} beat(s)" if beat_count is not None else "0 beats"
+print(f"[ok]      {project}/narration_script.py ({beat_info})")
+if scene_ok:
+    print(f"[ok]      {project}/animation.py (MainScene verified)")
+print(f"Validation passed for '{project}'.")
+PY
 }
 
 cmd_frames() {
@@ -493,8 +760,43 @@ cmd_frames() {
     "$mp4_path" --out "$out_dir" "${mode_args[@]}"
 
   if [[ "$open_after" -eq 1 ]]; then
-    open "$out_dir"
+    if command -v open >/dev/null 2>&1; then
+      open "$out_dir"
+    else
+      echo "Warning: 'open' command not found; frames saved in $out_dir" >&2
+    fi
   fi
+}
+
+count_project_beats() {
+  local script_file="$1"
+  local py_bin
+  py_bin="$(resolve_python_bin || true)"
+  if [[ -z "$py_bin" || ! -f "$script_file" ]]; then
+    echo "-"
+    return 0
+  fi
+  "$py_bin" - "$script_file" <<'PY' 2>/dev/null || echo "?"
+import ast
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+for node in tree.body:
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "BEATS":
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    print(len(node.value.elts))
+                    sys.exit(0)
+    elif isinstance(node, ast.AnnAssign):
+        if isinstance(node.target, ast.Name) and node.target.id == "BEATS" and node.value is not None:
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                print(len(node.value.elts))
+                sys.exit(0)
+print("?")
+PY
 }
 
 cmd_list() {
@@ -516,8 +818,8 @@ cmd_list() {
     return 0
   fi
 
-  printf "%-20s %-9s %-8s %-8s %s\n" "PROJECT" "CONTEXT" "SCRIPT" "SCENE" "VIDEOS"
-  printf "%-20s %-9s %-8s %-8s %s\n" "-------" "-------" "------" "-----" "------"
+  printf "%-20s %-9s %-8s %-8s %-7s %s\n" "PROJECT" "CONTEXT" "SCRIPT" "SCENE" "BEATS" "VIDEOS"
+  printf "%-20s %-9s %-8s %-8s %-7s %s\n" "-------" "-------" "------" "-----" "-----" "------"
 
   local name
   while IFS= read -r name; do
@@ -525,6 +827,7 @@ cmd_list() {
     local has_ctx="no"
     local has_script="no"
     local has_scene="no"
+    local beat_count="-"
     local videos=""
 
     if [[ -d "$ROOT_DIR/context/$name" ]]; then
@@ -532,6 +835,7 @@ cmd_list() {
     fi
     if [[ -f "$ROOT_DIR/projects/$name/narration_script.py" ]]; then
       has_script="yes"
+      beat_count="$(count_project_beats "$ROOT_DIR/projects/$name/narration_script.py")"
     fi
     if [[ -f "$ROOT_DIR/projects/$name/animation.py" ]]; then
       has_scene="yes"
@@ -553,7 +857,7 @@ cmd_list() {
       videos="-"
     fi
 
-    printf "%-20s %-9s %-8s %-8s %s\n" "$name" "$has_ctx" "$has_script" "$has_scene" "$videos"
+    printf "%-20s %-9s %-8s %-8s %-7s %s\n" "$name" "$has_ctx" "$has_script" "$has_scene" "$beat_count" "$videos"
   done <<< "$names"
 }
 
@@ -761,8 +1065,8 @@ cmd_update() {
   fi
 
   local req_before setup_before req_after setup_after
-  req_before="$(shasum -a 256 "$ROOT_DIR/requirements.txt" 2>/dev/null || true)"
-  setup_before="$(shasum -a 256 "$ROOT_DIR/scripts/setup.sh" 2>/dev/null || true)"
+  req_before="$(sha256_file "$ROOT_DIR/requirements.txt" 2>/dev/null || true)"
+  setup_before="$(sha256_file "$ROOT_DIR/scripts/setup.sh" 2>/dev/null || true)"
 
   echo "==> Updating paper-animator (v$cur -> v$latest)..."
   git -C "$ROOT_DIR" pull --ff-only
@@ -770,8 +1074,8 @@ cmd_update() {
   printf '%s %s\n' "$(date +%s)" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
   echo "Updated to paper-animator v$(current_version)."
 
-  req_after="$(shasum -a 256 "$ROOT_DIR/requirements.txt" 2>/dev/null || true)"
-  setup_after="$(shasum -a 256 "$ROOT_DIR/scripts/setup.sh" 2>/dev/null || true)"
+  req_after="$(sha256_file "$ROOT_DIR/requirements.txt" 2>/dev/null || true)"
+  setup_after="$(sha256_file "$ROOT_DIR/scripts/setup.sh" 2>/dev/null || true)"
   if [[ "$req_before" != "$req_after" || "$setup_before" != "$setup_after" ]]; then
     echo "==> Dependencies or setup changed; refreshing local toolchain..."
     "$ROOT_DIR/scripts/setup.sh"
@@ -844,13 +1148,18 @@ cmd_doctor() {
   fi
 
   # 5. LaTeX / TinyTeX
-  local tbin="$TINYTEX_DIR/bin/universal-darwin"
-  if [[ -x "$tbin/dvisvgm" && -x "$tbin/latex" ]]; then
+  local tbin=""
+  tbin="$(resolve_tinytex_bin "$TINYTEX_DIR" || true)"
+  if [[ -n "$tbin" && -x "$tbin/dvisvgm" && -x "$tbin/latex" ]]; then
     echo "[ok]      TinyTeX ($tbin)"
   elif command -v dvisvgm >/dev/null 2>&1 && command -v latex >/dev/null 2>&1; then
     echo "[ok]      LaTeX + dvisvgm (on PATH)"
   else
-    echo "[missing] LaTeX / TinyTeX ($tbin)"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      echo "[missing] LaTeX / TinyTeX ($TINYTEX_DIR/bin/universal-darwin)"
+    else
+      echo "[missing] LaTeX / TinyTeX ($TINYTEX_DIR/bin/* or system latex + dvisvgm)"
+    fi
     missing=1
   fi
 
@@ -893,6 +1202,9 @@ main() {
       ;;
     build|render)
       cmd_build "$@"
+      ;;
+    validate|check)
+      cmd_validate "$@"
       ;;
     demo)
       cmd_demo "$@"

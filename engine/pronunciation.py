@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -227,11 +228,26 @@ CASE_SENSITIVE_LEXICON: dict[str, str] = {
     "LLaMA": "lˈɑːmə",
     "Qwen": "kwˈɛn",
     "RoBERTa": "ɹoʊbˈɜːɾə",
+    "BERT": "bˈɜːt",
+    "ResNet": "ɹˈɛznɛt",
+    "ViT": "vˌiːaɪtˈiː",
+    "CUDA": "kˈuːdə",
     "ReLU": "ɹˈeɪluː",
     "GeLU": "dʒˈɛluː",
     "GELU": "dʒˈɛluː",
+    "SiLU": "sˈaɪluː",
+    "SwiGLU": "swˈɪɡluː",
     "LoRA": "lˈɔːɹə",
     "PyTorch": "pˈaɪtɔːɹtʃ",
+    "GPT": "dʒˌiːpiːtˈiː",
+    "NLP": "ˌɛnɛlpˈiː",
+    "GAN": "ɡˈæn",
+    "GANs": "ɡˈænz",
+    "VAE": "vˌiːeɪˈiː",
+    "BLEU": "blˈuː",
+    "ROUGE": "ɹˈuːʒ",
+    "CLIP": "klˈɪp",
+    "PaLM": "pˈɑːm",
 }
 
 CASE_INSENSITIVE_LEXICON: dict[str, str] = {
@@ -252,13 +268,53 @@ CASE_INSENSITIVE_LEXICON: dict[str, str] = {
     "riemannian": "ɹiːmˈɑːniən",
     "poincare": "pwænkɑːɹˈeɪ",
     "poincaré": "pwænkɑːɹˈeɪ",
+    "bayes": "bˈeɪz",
+    "bayesian": "bˈeɪʒən",
+    "jacobian": "dʒəkˈoʊbiən",
+    "hessian": "hˈɛʃən",
+    "wasserstein": "vˈɑːsɚʃtaɪn",
+    "hadamard": "hˈædəmɑːɹd",
+    "kronecker": "kɹˈoʊnɛkɚ",
+    "cholesky": "ʃəlˈɛski",
+    "hermitian": "hɜːmˈɪʃən",
+    "toeplitz": "tˈoʊplɪts",
+    "softmax": "sˈɔftmæks",
+    "softmaxed": "sˈɔftmækst",
+    "logit": "lˈoʊdʒɪt",
+    "logits": "lˈoʊdʒɪts",
+    "argmax": "ˈɑːɹɡmæks",
+    "argmin": "ˈɑːɹɡmɪn",
+    "lagrangian": "ləɡɹˈɑːndʒiən",
+    "hamiltonian": "hˌæməltˈoʊniən",
+    "bernoulli": "bɚnˈuːli",
+    "poisson": "pwɑːsˈɔːn",
+    "hilbert": "hˈɪlbɚt",
+    "banach": "bˈɑːnɑːk",
+    "chebyshev": "tʃˈɛbɪʃɛf",
+    "mahalanobis": "mˌɑːhɑːlənˈoʊbɪs",
+    "kalman": "kˈɑːlmən",
+    "levenshtein": "lˈɛvənʃtaɪn",
+    "kullback": "kˈʊlbæk",
+    "leibler": "lˈaɪblɚ",
+    "jensen": "dʒˈɛnsən",
+    "shannon": "ʃˈænən",
 }
 
-_PAUSE_RE = re.compile(r"\[pause:(\d+(?:\.\d+)?)\]", re.IGNORECASE)
+MAX_PAUSE_SECONDS = 5.0
+
+_PAUSE_RE = re.compile(r"\[pause:([^\]]*)\]", re.IGNORECASE)
+_UNCLOSED_PAUSE_RE = re.compile(r"\[pause:(?![^\[\]]*\])", re.IGNORECASE)
 _INLINE_IPA_RE = re.compile(r"\[([^\]]+)\]\(/([^/]+)/\)")
+_EMPTY_IPA_RE = re.compile(r"\[([^\]]*)\]\(/\s*/\)")
+_UNCLOSED_IPA_RE = re.compile(r"\[[^\]]+\]\(/(?![^)]*/\))[^)]*\)?")
 _LETTER_A_RE = re.compile(r"(?<![A-Za-z0-9_])A('s)?(?![A-Za-z0-9_])")
 _PAIRED_CONNECTOR_RE = re.compile(
     r"^\s*(?:to|and|or|versus|vs\.?|through|into|onto|plus|minus|times|over)\s+[B-Z]\b"
+)
+_MATH_RELATION_RE = re.compile(
+    r"^\s*(?:less than or equal to|greater than or equal to|not equal to|"
+    r"proportional to|subset of|approximately|not in|in)\b",
+    re.IGNORECASE,
 )
 
 _ATTACH_LEFT_PUNCT = set(",.;:!?)]}”’\"")
@@ -276,14 +332,56 @@ def parse_pause_segments(text: str) -> list[tuple[str, str | float]]:
         chunk = text[pos : match.start()].strip()
         if chunk:
             segments.append(("speech", chunk))
-        seconds = max(0.0, min(5.0, float(match.group(1))))
+        pos = match.end()
+        raw_val = match.group(1).strip()
+        try:
+            parsed = float(raw_val)
+        except ValueError:
+            continue
+        if not math.isfinite(parsed):
+            continue
+        seconds = max(0.0, min(MAX_PAUSE_SECONDS, parsed))
         if seconds > 0.0:
             segments.append(("pause", seconds))
-        pos = match.end()
     tail = text[pos:].strip()
     if tail:
         segments.append(("speech", tail))
     return segments
+
+
+def validate_tts_text(text: str) -> list[str]:
+    """Return warning messages for common markup pitfalls in raw tts_text."""
+    warnings: list[str] = []
+
+    for match in _UNCLOSED_PAUSE_RE.finditer(text):
+        warnings.append(f"Unclosed pause tag near position {match.start()}: {text[match.start():match.start()+20]!r}")
+
+    for match in _PAUSE_RE.finditer(text):
+        raw_val = match.group(1).strip()
+        if not raw_val:
+            warnings.append("Empty pause duration in [pause:] tag.")
+            continue
+        try:
+            parsed = float(raw_val)
+        except ValueError:
+            warnings.append(f"Invalid pause duration in [pause:{raw_val}].")
+            continue
+        if not math.isfinite(parsed):
+            warnings.append(f"Non-finite pause duration in [pause:{raw_val}].")
+        elif parsed < 0.0:
+            warnings.append(f"Negative pause duration in [pause:{raw_val}]; it will be skipped.")
+        elif parsed > MAX_PAUSE_SECONDS:
+            warnings.append(
+                f"Pause duration [pause:{raw_val}] exceeds {MAX_PAUSE_SECONDS:.1f}s and will be clamped."
+            )
+
+    for match in _EMPTY_IPA_RE.finditer(text):
+        warnings.append(f"Empty IPA override in {match.group(0)!r}.")
+
+    for match in _UNCLOSED_IPA_RE.finditer(text):
+        warnings.append(f"Unclosed or malformed inline IPA tag: {match.group(0)!r}.")
+
+    return warnings
 
 
 def normalize_math_and_abbrevs(text: str) -> str:
@@ -291,21 +389,79 @@ def normalize_math_and_abbrevs(text: str) -> str:
     out = re.sub(r"\s*(?:->|→|=>|⇒)\s*", " to ", text)
     out = re.sub(r"\bA/B\b", "A B", out)
 
-    out = re.sub(r"\bvs\.?(?=\s|$|[,.;:])", "versus", out, flags=re.IGNORECASE)
+    # Match an abbreviation's optional trailing dot only at a true boundary (never
+    # backtracking to leave a stray '.' before "'s", "/", or word characters).
+    abbrev_end = r"(?:\.(?=\s|$|[,;:)'’\"])|(?=\s|$|[,;:)]))"
+    out = re.sub(rf"\bvs{abbrev_end}", "versus", out, flags=re.IGNORECASE)
     out = re.sub(r"\be\.g\.,?", "for example,", out, flags=re.IGNORECASE)
     out = re.sub(r"\bi\.e\.,?", "that is,", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bet\s+al\.[’']s\b", "and others'", out, flags=re.IGNORECASE)
+    out = re.sub(rf"\bet\s+al{abbrev_end}", "and others", out, flags=re.IGNORECASE)
+    out = re.sub(rf"\bw\.r\.t{abbrev_end}", "with respect to", out, flags=re.IGNORECASE)
+    out = re.sub(
+        rf"\bi\.i\.d{abbrev_end}",
+        "independent and identically distributed",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(rf"\bs\.t{abbrev_end}", "such that", out, flags=re.IGNORECASE)
+    out = re.sub(r"\beqs\.(?=\()", "equations ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\beqs\.(?=\s|$|[,.;:)])", "equations", out, flags=re.IGNORECASE)
+    out = re.sub(r"\beq\.(?=\()", "equation ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\beq\.(?=\s|$|[,.;:)])", "equation", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bfigs\.(?=\()", "figures ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bfigs\.(?=\s|$|[,.;:)])", "figures", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bfig\.(?=\()", "figure ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bfig\.(?=\s|$|[,.;:)])", "figure", out, flags=re.IGNORECASE)
 
     out = re.sub(r"\bO\(([A-Za-z])\s*\^\s*2\)", r"big O of \1 squared", out)
     out = re.sub(r"\bO\(([A-Za-z])\s*\^\s*3\)", r"big O of \1 cubed", out)
     out = re.sub(r"\bO\(([A-Za-z])\s+log\s+([A-Za-z])\)", r"big O of \1 log \2", out)
     out = re.sub(r"\bO\(([A-Za-z1])\)", r"big O of \1", out)
 
-    out = re.sub(r"(\d+)\s*\^\s*-\s*(\d+)", r"\1 to the minus \2", out)
-    out = re.sub(r"(\d+)\s*\^\s*2\b", r"\1 squared", out)
-    out = re.sub(r"(\d+)\s*\^\s*3\b", r"\1 cubed", out)
-    out = re.sub(r"(\d+)\s*\^\s*(\d+)", r"\1 to the \2", out)
+    # Common Unicode math symbols (collapse surrounding whitespace afterward)
+    out = re.sub(r"-\s*∞", " negative infinity ", out)
+    for symbol, spoken in (
+        ("≈", "approximately"),
+        ("≤", "less than or equal to"),
+        ("≥", "greater than or equal to"),
+        ("≠", "not equal to"),
+        ("±", "plus or minus"),
+        ("∝", "proportional to"),
+        ("∈", "in"),
+        ("∉", "not in"),
+        ("⊂", "subset of"),
+        ("∀", "for all"),
+        ("∃", "there exists"),
+        ("∑", "sum"),
+        ("∞", "infinity"),
+    ):
+        out = out.replace(symbol, f" {spoken} ")
 
-    out = re.sub(r"\b(\d+)\s*[x×]\s*(\d+)\b", r"\1 by \2", out)
+    # Scientific notation: 1e-4, 1.5e-5, 2.5E+10, 3e8
+    out = re.sub(r"\b(\d+(?:\.\d+)?)[eE]\+(\d+)\b", r"\1 times 10 to the \2", out)
+    out = re.sub(r"\b(\d+(?:\.\d+)?)[eE]-(\d+)\b", r"\1 times 10 to the minus \2", out)
+    out = re.sub(r"\b(\d+(?:\.\d+)?)[eE](\d+)\b", r"\1 times 10 to the \2", out)
+
+    # Exponents (supporting braced and decimal forms)
+    out = re.sub(
+        r"(\d+(?:\.\d+)?)\s*\^\s*\{\s*-\s*(\d+(?:\.\d+)?)\s*\}",
+        r"\1 to the minus \2",
+        out,
+    )
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*\^\s*\{\s*2\s*\}", r"\1 squared", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*\^\s*\{\s*3\s*\}", r"\1 cubed", out)
+    out = re.sub(
+        r"(\d+(?:\.\d+)?)\s*\^\s*\{\s*(\d+(?:\.\d+)?)\s*\}",
+        r"\1 to the \2",
+        out,
+    )
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*\^\s*-\s*(\d+(?:\.\d+)?)", r"\1 to the minus \2", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*\^\s*2(?![\d]|\.\d)", r"\1 squared", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*\^\s*3(?![\d]|\.\d)", r"\1 cubed", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*\^\s*(\d+(?:\.\d+)?)", r"\1 to the \2", out)
+
+    out = re.sub(r"\b(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\b", r"\1 by \2", out)
     out = re.sub(
         r"\b(\d+(?:\.\d+)?)\s*[x×](?=\s+(?:faster|slower|larger|smaller|more|less|"
         r"bigger|higher|lower|speedup|improvement|reduction|compression|cheaper|better)\b)",
@@ -317,6 +473,14 @@ def normalize_math_and_abbrevs(text: str) -> str:
     out = re.sub(r"\b(\d+(?:\.\d+)?)B\b", r"\1 billion", out)
     out = re.sub(r"\b(\d+(?:\.\d+)?)M\b", r"\1 million", out)
     out = re.sub(r"\b(\d+(?:\.\d+)?)T\b", r"\1 trillion", out)
+
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"[ \t]+([,.;:!?)\]}])", r"\1", out)
+    out = re.sub(r"([(\[{])[ \t]+", r"\1", out)
+    if text and not text[0].isspace():
+        out = out.lstrip(" \t")
+    if text and not text[-1].isspace():
+        out = out.rstrip(" \t")
     return out
 
 
@@ -370,6 +534,8 @@ def _should_speak_a_as_letter(
     if not next_non_ws or next_non_ws[0] in ",.;:!?)]}”’\"=<>+-*/":
         return True
     if _PAIRED_CONNECTOR_RE.match(suffix):
+        return True
+    if _MATH_RELATION_RE.match(suffix):
         return True
     if next_word.lower() in _A_VERBS_AND_MATH:
         return True

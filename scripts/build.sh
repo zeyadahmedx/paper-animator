@@ -45,6 +45,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$AUDIO_MODE" == "voice" && -z "${VOICE_PRESET//[[:space:]]/}" ]]; then
+  echo "Error: Voice preset must not be empty." >&2
+  exit 1
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJ_DIR="$ROOT_DIR/projects/$PROJECT"
 SCENE_FILE="$PROJ_DIR/animation.py"
@@ -65,8 +70,19 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   exit 1
 fi
 
+TINYTEX_BIN=""
 if [[ -d "$TINYTEX_DIR/bin/universal-darwin" ]]; then
-  export PATH="$TINYTEX_DIR/bin/universal-darwin:$PATH"
+  TINYTEX_BIN="$TINYTEX_DIR/bin/universal-darwin"
+elif [[ -d "$TINYTEX_DIR/bin" ]]; then
+  for candidate in "$TINYTEX_DIR"/bin/*; do
+    if [[ -d "$candidate" && -x "$candidate/dvisvgm" ]]; then
+      TINYTEX_BIN="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -n "$TINYTEX_BIN" ]]; then
+  export PATH="$TINYTEX_BIN:$PATH"
 fi
 export PATH="$VENV_DIR/bin:$PATH"
 export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
