@@ -9,7 +9,7 @@ Turn academic papers, LaTeX, figures, and code into **3Blue1Brown-style Manim vi
 </p>
 
 > [!WARNING]
-> **Beta Disclaimer:** `paper-animator` is currently a **beta version** under active development and was orchestrated by **Gemini 4 Neon**. Features, CLI flags, and generated scripts/animations may change, and outputs should be reviewed for technical and visual accuracy.
+> **Beta Disclaimer:** `paper-animator` is currently a **beta version** under active development and was built with **Gemini** models. Features, CLI flags, and generated scripts/animations may change, and outputs should be reviewed for technical and visual accuracy.
 
 ## Quick Start
 
